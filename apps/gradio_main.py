@@ -9,9 +9,12 @@ import time
 import numpy as np
 import queue
 import threading
+import zipfile
 import yaml
+from pathlib import Path
 from vieneu_utils.core_utils import split_text_into_chunks, join_audio_chunks, env_bool, split_into_chunks_v2, get_silence_duration_v2
 from vieneu_utils.phonemize_text import phonemize_with_dict
+from apps.epub_audiobook import synthesize_epub_to_audiobook
 from sea_g2p import Normalizer
 from functools import lru_cache
 import gc
@@ -678,6 +681,46 @@ def load_model(backbone_choice: str, codec_choice: str, device_choice: str,
 
 # --- 2. DATA & HELPERS ---
 
+def resolve_reference_voice(voice_choice: str, custom_audio, custom_text: str, mode_tab: str):
+    """Resolve reference codes/text from preset voice or uploaded cloning sample."""
+    global tts, current_backbone
+
+    ref_codes = None
+    ref_text_raw = ""
+    source_label = ""
+
+    if mode_tab == "preset_mode":
+        if not voice_choice:
+            raise ValueError("Vui lòng chọn giọng mẫu.")
+        if "⚠️" in voice_choice:
+            raise ValueError("Không có giọng mẫu khả dụng. Vui lòng chuyển sang Tab Voice Cloning.")
+
+        voice_data = tts.get_preset_voice(voice_choice)
+        ref_codes = voice_data["codes"]
+        ref_text_raw = voice_data.get("text", "")
+        source_label = f"Preset: {voice_choice}"
+
+    elif mode_tab == "custom_mode":
+        if custom_audio is None:
+            raise ValueError("Vui lòng upload file Audio mẫu (Reference Audio)!")
+
+        is_turbo = "v2-Turbo" in (current_backbone or "")
+        if not is_turbo and (not custom_text or not custom_text.strip()):
+            raise ValueError("Vui lòng nhập nội dung văn bản của Audio mẫu (Reference Text)!")
+
+        ref_text_raw = custom_text.strip() if custom_text else ""
+        ref_codes = tts.encode_reference(custom_audio)
+        source_label = "Voice Cloning (Custom Audio)"
+    else:
+        raise ValueError("Chế độ giọng không hợp lệ.")
+
+    if 'torch' in sys.modules:
+        import torch
+        if isinstance(ref_codes, torch.Tensor):
+            ref_codes = ref_codes.cpu().numpy()
+
+    return ref_codes, ref_text_raw, source_label
+
 def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: str, 
                       mode_tab: str, generation_mode: str, use_batch: bool, max_batch_size_run: int,
                       temperature: float, max_chars_chunk: int):
@@ -702,36 +745,12 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
     yield None, "📄 Đang xử lý Reference..."
     
     try:
-        ref_codes = None
-        ref_text_raw = ""
-        
-        if mode_tab == "preset_mode":
-            if not voice_choice:
-                raise ValueError("Vui lòng chọn giọng mẫu.")
-            if "⚠️" in voice_choice:
-                raise ValueError("Không có giọng mẫu khả dụng. Vui lòng chuyển sang Tab Voice Cloning.")
-            
-            # Use SDK method - handles caching and JSON internally
-            voice_data = tts.get_preset_voice(voice_choice)
-            ref_codes = voice_data['codes']
-            ref_text_raw = voice_data['text']
-        
-        elif mode_tab == "custom_mode":
-            if custom_audio is None:
-                raise ValueError("Vui lòng upload file Audio mẫu (Reference Audio)!")
-            
-            is_turbo = "v2-Turbo" in (current_backbone or "")
-            if not is_turbo and (not custom_text or not custom_text.strip()):
-                raise ValueError("Vui lòng nhập nội dung văn bản của Audio mẫu (Reference Text)!")
-            
-            ref_text_raw = custom_text.strip() if custom_text else ""
-            ref_codes = tts.encode_reference(custom_audio)
-
-        # Ensure numpy for inference
-        if 'torch' in sys.modules:
-            import torch
-            if isinstance(ref_codes, torch.Tensor):
-                ref_codes = ref_codes.cpu().numpy()
+        ref_codes, ref_text_raw, _ = resolve_reference_voice(
+            voice_choice=voice_choice,
+            custom_audio=custom_audio,
+            custom_text=custom_text,
+            mode_tab=mode_tab,
+        )
 
     except Exception as e:
         yield None, f"❌ Lỗi xử lý Reference Audio: {str(e)}"
@@ -850,7 +869,7 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                 tts.cleanup_memory()
             
             cleanup_gpu_memory()
-            
+
         except Exception as e:
             # Check for CUDA OOM specifically if torch is loaded
             if 'torch' in sys.modules:
@@ -864,24 +883,24 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                         f"Chi tiết: {str(e)}"
                     )
                     return
-            
+
             import traceback
             traceback.print_exc()
             cleanup_gpu_memory()
             yield None, f"❌ Lỗi Standard Mode: {str(e)}"
             return
-    
+
     # === STREAMING MODE ===
     else:
         sr = 24000
         crossfade_samples = int(sr * 0.03)
         audio_queue = queue.Queue(maxsize=100)
         PRE_BUFFER_SIZE = 3
-        
+
         end_event = threading.Event()
         error_event = threading.Event()
         error_msg = ""
-        
+
         normalized_text = _text_normalizer.normalize(raw_text)
         is_v2_turbo = "v2-Turbo" in (current_backbone or "")
         if is_v2_turbo:
@@ -889,17 +908,17 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
             text_chunks = split_into_chunks_v2(phonemes, max_chunk_size=max_chars_chunk)
         else:
             text_chunks = split_text_into_chunks(normalized_text, max_chars=max_chars_chunk)
-        
+
         def producer_thread():
             nonlocal error_msg
             try:
                 previous_tail = None
-                
+
                 for i, chunk_text in enumerate(text_chunks):
                     if is_v2_turbo:
                         stream_gen = tts.infer_stream(
-                            chunk_text, 
-                            ref_codes=ref_codes, 
+                            chunk_text,
+                            ref_codes=ref_codes,
                             temperature=temperature,
                             max_chars=max_chars_chunk,
                             skip_normalize=True,
@@ -907,27 +926,27 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                         )
                     else:
                         stream_gen = tts.infer_stream(
-                            chunk_text, 
-                            ref_codes=ref_codes, 
+                            chunk_text,
+                            ref_codes=ref_codes,
                             ref_text=ref_text_raw,
                             temperature=temperature,
                             max_chars=max_chars_chunk,
                             skip_normalize=True
                         )
-                    
+
                     for part_idx, audio_part in enumerate(stream_gen):
                         if audio_part is None or len(audio_part) == 0:
                             continue
-                        
+
                         if previous_tail is not None and len(previous_tail) > 0:
                             overlap = min(len(previous_tail), len(audio_part), crossfade_samples)
                             if overlap > 0:
                                 fade_out = np.linspace(1.0, 0.0, overlap, dtype=np.float32)
                                 fade_in = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
-                                
-                                blended = (audio_part[:overlap] * fade_in + 
+
+                                blended = (audio_part[:overlap] * fade_in +
                                          previous_tail[-overlap:] * fade_out)
-                                
+
                                 processed = np.concatenate([
                                     previous_tail[:-overlap] if len(previous_tail) > overlap else np.array([]),
                                     blended,
@@ -935,7 +954,7 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                                 ])
                             else:
                                 processed = np.concatenate([previous_tail, audio_part])
-                            
+
                             tail_size = min(crossfade_samples, len(processed))
                             previous_tail = processed[-tail_size:].copy()
                             output_chunk = processed[:-tail_size] if len(processed) > tail_size else processed
@@ -943,19 +962,19 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                             tail_size = min(crossfade_samples, len(audio_part))
                             previous_tail = audio_part[-tail_size:].copy()
                             output_chunk = audio_part[:-tail_size] if len(audio_part) > tail_size else audio_part
-                        
+
                         if len(output_chunk) > 0:
                             audio_queue.put((sr, output_chunk))
-                            
+
                     # Add silence between chunks for Turbo v2
                     if is_v2_turbo and i < len(text_chunks) - 1:
                         sil_dur = get_silence_duration_v2(chunk_text)
                         sil_wav = np.zeros(int(sr * sil_dur), dtype=np.float32)
                         audio_queue.put((sr, sil_wav))
-                
+
                 if previous_tail is not None and len(previous_tail) > 0:
                     audio_queue.put((sr, previous_tail))
-                    
+
             except Exception as e:
                 import traceback
                 traceback.print_exc()
@@ -964,11 +983,11 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
             finally:
                 end_event.set()
                 audio_queue.put(None)
-        
+
         threading.Thread(target=producer_thread, daemon=True).start()
-        
+
         yield (sr, np.zeros(int(sr * 0.05))), "📄 Đang buffering..."
-        
+
         pre_buffer = []
         while len(pre_buffer) < PRE_BUFFER_SIZE:
             try:
@@ -981,13 +1000,13 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                     yield None, f"❌ Lỗi: {error_msg}"
                     return
                 break
-        
+
         full_audio_buffer = []
         backend_info = "🚀 LMDeploy" if using_lmdeploy else "📦 Standard"
         for sr, audio_data in pre_buffer:
             full_audio_buffer.append(audio_data)
             yield (sr, audio_data), f"🔊 Đang phát ({backend_info})..."
-        
+
         while True:
             try:
                 item = audio_queue.get(timeout=0.05)
@@ -1003,19 +1022,223 @@ def synthesize_speech(text: str, voice_choice: str, custom_audio, custom_text: s
                 if end_event.is_set() and audio_queue.empty():
                     break
                 continue
-        
+
         if full_audio_buffer:
             final_wav = np.concatenate(full_audio_buffer)
             with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
                 sf.write(tmp.name, final_wav, sr)
-                
+
                 yield tmp.name, f"✅ Hoàn tất Streaming! ({backend_info})"
-            
+
             # Cleanup memory
             if using_lmdeploy and hasattr(tts, 'cleanup_memory'):
                 tts.cleanup_memory()
-            
+
             cleanup_gpu_memory()
+
+
+def _build_chapter_zip(chapter_paths: list[str]) -> str | None:
+    """Create a ZIP bundle for generated chapter files."""
+    valid_paths = [Path(path) for path in chapter_paths if path and Path(path).exists()]
+    if not valid_paths:
+        return None
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".zip") as tmp:
+        zip_path = tmp.name
+
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for chapter_path in valid_paths:
+            archive.write(str(chapter_path), arcname=chapter_path.name)
+
+    return zip_path
+
+
+def synthesize_epub(
+    epub_file,
+    voice_choice: str,
+    custom_audio,
+    custom_text: str,
+    mode_tab: str,
+    temperature: float,
+    max_chars_chunk: int,
+    chunk_silence_s: float,
+    chapter_silence_s: float,
+    output_format: str,
+    mp3_bitrate_kbps: int,
+    section_headings: str,
+):
+    """Convert EPUB into per-chapter audio and a merged full audiobook."""
+    global tts, model_loaded
+
+    chapter_map: dict[str, str] = {}
+    chapter_files: list[str] = []
+
+    def _selector_update():
+        return gr.update(choices=list(chapter_map.keys()), value=None)
+
+    if not model_loaded or tts is None:
+        yield None, "⚠️ Vui lòng tải model trước!", None, None, chapter_files, _selector_update(), chapter_map
+        return
+
+    if not epub_file:
+        yield None, "⚠️ Vui lòng chọn file EPUB.", None, None, chapter_files, _selector_update(), chapter_map
+        return
+
+    # Gradio File may return filepath string or file object depending on settings.
+    epub_path = epub_file if isinstance(epub_file, str) else getattr(epub_file, "name", None)
+    if not epub_path:
+        yield None, "⚠️ Không thể xác định đường dẫn file EPUB.", None, None, chapter_files, _selector_update(), chapter_map
+        return
+
+    yield None, "📄 Đang xử lý Reference cho EPUB...", None, None, chapter_files, _selector_update(), chapter_map
+
+    try:
+        ref_codes, ref_text_raw, reference_label = resolve_reference_voice(
+            voice_choice=voice_choice,
+            custom_audio=custom_audio,
+            custom_text=custom_text,
+            mode_tab=mode_tab,
+        )
+    except Exception as e:
+        yield None, f"❌ Lỗi xử lý Reference Audio: {str(e)}", None, None, chapter_files, _selector_update(), chapter_map
+        return
+
+    yield None, f"📚 Đang khởi tạo job EPUB... ({reference_label})", None, None, chapter_files, _selector_update(), chapter_map
+
+    progress_trace = []
+    progress_queue = queue.Queue()
+    done_event = threading.Event()
+    result_holder = {"result": None, "error": None}
+
+    def progress_callback(message: str, done: int, total: int) -> None:
+        progress_queue.put({"type": "progress", "message": message, "done": done, "total": total})
+
+    def chapter_callback(chapter_result) -> None:
+        progress_queue.put({"type": "chapter", "chapter": chapter_result})
+
+    def worker() -> None:
+        try:
+            result_holder["result"] = synthesize_epub_to_audiobook(
+                tts=tts,
+                epub_path=epub_path,
+                voice_name=voice_choice if mode_tab == "preset_mode" else None,
+                ref_codes=ref_codes,
+                ref_text=ref_text_raw,
+                temperature=float(temperature),
+                max_chars_chunk=int(max_chars_chunk),
+                chunk_silence_s=float(chunk_silence_s),
+                chapter_silence_s=float(chapter_silence_s),
+                output_format=str(output_format or "wav"),
+                mp3_bitrate_kbps=int(mp3_bitrate_kbps),
+                section_headings=section_headings,
+                progress_callback=progress_callback,
+                chapter_callback=chapter_callback,
+            )
+        except BaseException as exc:
+            result_holder["error"] = RuntimeError(str(exc))
+        finally:
+            done_event.set()
+            progress_queue.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    while True:
+        try:
+            item = progress_queue.get(timeout=0.25)
+        except queue.Empty:
+            if done_event.is_set():
+                break
+            continue
+
+        if item is None:
+            if done_event.is_set():
+                break
+            continue
+
+        if item.get("type") == "chapter":
+            chapter = item.get("chapter")
+            if chapter is not None and chapter.output_path and Path(chapter.output_path).exists():
+                chapter_label = f"{int(chapter.index):03d} - {chapter.title}"
+                chapter_map[chapter_label] = chapter.output_path
+                chapter_files = list(chapter_map.values())
+                progress_trace.append(
+                    f"[Chapter {int(chapter.index):03d}] ✅ Xong: {chapter.title}"
+                )
+                status_preview = [
+                    "📚 Đang xử lý EPUB theo từng chapter...",
+                    f"✅ Đã hoàn thành: {len(chapter_files)} chapter",
+                ] + progress_trace[-10:]
+                yield None, "\n".join(status_preview), None, None, chapter_files, _selector_update(), chapter_map.copy()
+            continue
+
+        message = item.get("message", "")
+        done = item.get("done", 0)
+        total = item.get("total", 0)
+        progress_trace.append(f"[{done}/{total}] {message}")
+        status_preview = [
+            "📚 Đang xử lý EPUB theo từng chapter...",
+            f"✅ Đã hoàn thành: {len(chapter_files)} chapter",
+        ] + progress_trace[-10:]
+        yield None, "\n".join(status_preview), None, None, chapter_files, _selector_update(), chapter_map.copy()
+
+    if result_holder["error"] is not None:
+        error_status = [
+            f"❌ Lỗi xử lý EPUB: {result_holder['error']}",
+            f"✅ Chapter đã xong trước lỗi: {len(chapter_files)}",
+        ]
+        yield None, "\n".join(error_status), None, None, chapter_files, _selector_update(), chapter_map.copy()
+        return
+
+    result = result_holder["result"]
+    if result is None:
+        yield None, "❌ Job EPUB kết thúc không có kết quả.", None, None, chapter_files, _selector_update(), chapter_map.copy()
+        return
+
+    # Ensure final chapter map has full canonical list from result ordering.
+    if result.chapter_results:
+        chapter_map = {
+            f"{int(chapter.index):03d} - {chapter.title}": chapter.output_path
+            for chapter in result.chapter_results
+            if chapter.output_path and Path(chapter.output_path).exists()
+        }
+        chapter_files = list(chapter_map.values())
+
+    chapter_zip_path = _build_chapter_zip([chapter.output_path for chapter in result.chapter_results])
+    total_duration = sum(chapter.duration_seconds for chapter in result.chapter_results)
+
+    status_lines = [
+        "✅ EPUB đã được chuyển thành audiobook thành công.",
+        f"• Nguồn giọng: {reference_label}",
+        f"• Số chapter: {len(result.chapter_results)}",
+        f"• Tổng thời lượng: {total_duration:.2f} giây",
+        f"• Temperature áp dụng: {float(temperature):.2f}",
+        f"• Định dạng output: {result.output_format.upper()}",
+        f"• Thư mục output: {result.output_dir}",
+    ]
+
+    if progress_trace:
+        status_lines.append("\n📌 Nhật ký tiến trình:")
+        status_lines.extend(progress_trace[-10:])
+
+    yield (
+        result.full_audio_path,
+        "\n".join(status_lines),
+        result.metadata_path,
+        chapter_zip_path,
+        chapter_files,
+        _selector_update(),
+        chapter_map.copy(),
+    )
+
+
+def select_epub_chapter_audio(chapter_choice: str, chapter_map: dict):
+    """Return audio path for selected chapter so user can manually press play."""
+    if not chapter_choice or not isinstance(chapter_map, dict):
+        return None
+    chapter_audio_path = chapter_map.get(chapter_choice)
+    if chapter_audio_path and Path(chapter_audio_path).exists():
+        return chapter_audio_path
+    return None
 
 
 # --- 4. UI SETUP ---
@@ -1364,9 +1587,53 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                             label="📝 Max Chars per Chunk",
                             info="Độ dài tối đa mỗi đoạn xử lý."
                         )
+
+                with gr.Accordion("📚 EPUB to Audiobook (Beta)", open=False):
+                    epub_file_input = gr.File(
+                        label="📘 File EPUB",
+                        file_types=[".epub"],
+                        type="filepath"
+                    )
+                    gr.Markdown("💡 EPUB sẽ dùng giá trị **Temperature** trong mục **⚙️ Cài đặt nâng cao (Generation)**.")
+                    epub_section_headings = gr.Textbox(
+                        label="🔎 Heading Keywords (tùy chọn)",
+                        placeholder="Ví dụ: chapter, chương, phần",
+                        info="Để trống để dùng bộ heading mặc định."
+                    )
+                    with gr.Row():
+                        epub_chunk_silence_slider = gr.Slider(
+                            minimum=0.0,
+                            maximum=0.5,
+                            value=0.25,
+                            step=0.01,
+                            label="⏱️ Pause giữa các đoạn (giây)",
+                        )
+                        epub_chapter_silence_slider = gr.Slider(
+                            minimum=0.0,
+                            maximum=3.0,
+                            value=1.5,
+                            step=0.1,
+                            label="📖 Pause giữa các chương (giây)",
+                        )
+                    with gr.Row():
+                        epub_output_format = gr.Radio(
+                            choices=["wav", "mp3"],
+                            value="wav",
+                            label="🎧 Định dạng audiobook",
+                            info="MP3 yêu cầu ffmpeg trong hệ thống."
+                        )
+                        epub_mp3_bitrate_slider = gr.Slider(
+                            minimum=64,
+                            maximum=320,
+                            value=128,
+                            step=32,
+                            label="🎼 MP3 Bitrate (kbps)",
+                        )
+                    btn_generate_epub = gr.Button("📚 Tạo Audiobook từ EPUB", variant="primary")
                 
                 # State to track current mode (replaces unreliable Textbox/Tabs input)
                 current_mode_state = gr.State("preset_mode")
+                epub_chapter_map_state = gr.State({})
                 
                 with gr.Row():
                     btn_generate = gr.Button("🎵 Bắt đầu", variant="primary", scale=2, interactive=False)
@@ -1386,6 +1653,37 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                     max_lines=10,
                     show_copy_button=True
                 )
+                epub_audio_output = gr.Audio(
+                    label="Audiobook từ EPUB",
+                    type="filepath",
+                    autoplay=False,
+                )
+                epub_status_output = gr.Textbox(
+                    label="Trạng thái EPUB",
+                    elem_classes="status-box",
+                    lines=5,
+                    max_lines=10,
+                    show_copy_button=True,
+                )
+                with gr.Row():
+                    epub_metadata_output = gr.File(label="Metadata (JSON)")
+                    epub_chapters_zip_output = gr.File(label="Các chương (ZIP)")
+                epub_chapter_files_output = gr.File(
+                    label="Download từng chapter",
+                    file_count="multiple",
+                )
+                with gr.Row():
+                    epub_chapter_selector = gr.Dropdown(
+                        choices=[],
+                        value=None,
+                        label="Chọn chapter để nghe",
+                        info="Audio chỉ phát khi bạn chọn chapter và bấm play.",
+                    )
+                    epub_chapter_audio_output = gr.Audio(
+                        label="Nghe chapter đã chọn",
+                        type="filepath",
+                        autoplay=False,
+                    )
                 gr.Markdown("<div style='text-align: center; color: #64748b; font-size: 0.8rem;'>🔒 Audio được đóng dấu bản quyền ẩn (Watermarker) để bảo mật và định danh AI.</div>")
         
         # # --- EVENT HANDLERS ---
@@ -1518,13 +1816,58 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                     temperature_slider, max_chars_chunk_slider],
             outputs=[audio_output, status_output]
         )
+
+        btn_generate_epub.click(
+            fn=lambda: (None, [], gr.update(choices=[], value=None), {}),
+            outputs=[
+                epub_chapter_audio_output,
+                epub_chapter_files_output,
+                epub_chapter_selector,
+                epub_chapter_map_state,
+            ],
+        )
+
+        epub_generate_event = btn_generate_epub.click(
+            fn=synthesize_epub,
+            inputs=[
+                epub_file_input,
+                voice_select,
+                custom_audio,
+                custom_text,
+                current_mode_state,
+                temperature_slider,
+                max_chars_chunk_slider,
+                epub_chunk_silence_slider,
+                epub_chapter_silence_slider,
+                epub_output_format,
+                epub_mp3_bitrate_slider,
+                epub_section_headings,
+            ],
+            outputs=[
+                epub_audio_output,
+                epub_status_output,
+                epub_metadata_output,
+                epub_chapters_zip_output,
+                epub_chapter_files_output,
+                epub_chapter_selector,
+                epub_chapter_map_state,
+            ],
+        )
+
+        epub_chapter_selector.change(
+            fn=select_epub_chapter_audio,
+            inputs=[epub_chapter_selector, epub_chapter_map_state],
+            outputs=[epub_chapter_audio_output],
+        )
         
         # When generation starts, enable stop button
         btn_generate.click(lambda: gr.update(interactive=True), outputs=btn_stop)
+        btn_generate_epub.click(lambda: gr.update(interactive=True), outputs=btn_stop)
         # When generation ends/stops, disable stop button
         generate_event.then(lambda: gr.update(interactive=False), outputs=btn_stop)
+        epub_generate_event.then(lambda: gr.update(interactive=False), outputs=btn_stop)
         
-        btn_stop.click(fn=None, cancels=[generate_event])
+        btn_stop.click(fn=None, cancels=[generate_event, epub_generate_event])
         btn_stop.click(lambda: (None, "⏹️ Đã dừng tạo giọng nói."), outputs=[audio_output, status_output])
         btn_stop.click(lambda: gr.update(interactive=False), outputs=btn_stop)
 

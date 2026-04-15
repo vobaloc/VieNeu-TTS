@@ -11,6 +11,7 @@ antlr4-python3-runtime==4.9.3
 anyio==4.11.0
 attrs==25.4.0
 audioread==3.1.0
+beautifulsoup4>=4.12.3
 babel==2.17.0
 blobfile==3.1.0
 brotli==1.1.0
@@ -27,6 +28,7 @@ decorator==5.2.1
 dill==0.4.0
 distro==1.9.0
 dlinfo==2.0.0
+ebooklib>=0.18
 einops==0.8.1
 einx==0.3.0
 fastapi==0.120.2

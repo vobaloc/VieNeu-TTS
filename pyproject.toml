@@ -72,6 +72,8 @@ dependencies = [
     "gradio>=5.49.1",
     "perth>=0.2.0",
     "librosa>=0.11.0",
+    "ebooklib>=0.18",
+    "beautifulsoup4>=4.12.3",
     "tqdm",
 ]
 
@@ -115,7 +117,7 @@ gpu = [
 ]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 
 [project.scripts]
 vieneu-web = "apps.gradio_main:main"
